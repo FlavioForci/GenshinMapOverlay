@@ -4,7 +4,7 @@ Alle Marker, direkt auf deiner **Ingame-Karte**. Drück in Genshin Impact auf **
 Truhen, Oculi, Rätsel und 690 weitere Markerarten auf die Karte, mit einem Foto zu jedem Fundort. Es
 folgt, wenn du ziehst und zoomst, und fasst das Spiel nie an.
 
-**[Neueste Version herunterladen](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest)** ·
+**[Download für Linux](https://github.com/mikilimj/GenshinMapOverlay/releases/latest)** · [Originalversionen](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest) ·
 [Webseite](https://genshin-map-overlay.pages.dev) · [Discord](https://discord.gg/TaKd4BU8f) ·
 [Auf Ko-fi unterstützen](https://ko-fi.com/s/819525a108)
 
@@ -56,11 +56,14 @@ melde Auffälligkeiten im [Discord](https://discord.gg/TaKd4BU8f). Genshin läuf
 Wine oder Proton. Das unterstützt HoYoverse nicht offiziell, unabhängig vom Overlay.
 
 1. `GenshinMapOverlay-<Version>-linux-x86_64.AppImage` unter
-   [Releases](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest) laden, ausführbar
-   machen (`chmod +x GenshinMapOverlay-*.AppImage`) und starten. AppImages brauchen FUSE 2: unter
+   [Releases](https://github.com/mikilimj/GenshinMapOverlay/releases/latest) laden, ausführbar
+   machen (`chmod +x GenshinMapOverlay-*.AppImage`) und starten (z. B. `./GenshinMapOverlay-1.1.5-linux-x86_64.AppImage`).
+   AppImages brauchen FUSE 2: unter
    Ubuntu 22.04 `sudo apt install libfuse2`, unter Ubuntu 24.04 `sudo apt install libfuse2t64`.
+   Ohne FUSE lässt sich das AppImage mit `--appimage-extract-and-run` starten.
    Unter Debian/Ubuntu geht stattdessen auch `GenshinMapOverlay-<Version>-linux-amd64.deb`
-   (`sudo apt install ./GenshinMapOverlay-*-linux-amd64.deb`), gestartet wird dann übers App-Menü.
+   (`sudo apt install ./GenshinMapOverlay-*-linux-amd64.deb`), gestartet wird dann übers App-Menü oder mit
+   `genshin-map-overlay`.
 2. Das Overlay sitzt im Infobereich. Unter GNOME braucht das die Erweiterung **AppIndicator and
    KStatusNotifierItem Support** (bei Ubuntu schon dabei). Ohne Infobereich gehen die Tasten und der
    Reiter **Marker** an der Karte trotzdem. Beenden mit `pkill -f genshin-map-overlay`.
@@ -84,7 +87,7 @@ Einschränkungen unter Linux:
 - **Genshin randlos starten** und der Tasten-Helfer gibt es nur unter Windows.
 - Noch nicht getestet: mehrere Monitore, Gamescope, Wines virtueller Desktop, Tippen in der Panel-Suche.
 
-Einstellungen, Cache, Log und gefundene Marker liegen in `~/.config/Genshin Map Overlay`. Tray-Menü →
+Einstellungen, Cache, Log und Profilfortschritt liegen in `${XDG_CONFIG_HOME:-$HOME/.config}/Genshin Map Overlay`. Tray-Menü →
 **Beim Anmelden starten** trägt das Overlay in `~/.config/autostart` ein.
 
 ## Bedienung
@@ -100,8 +103,9 @@ Einstellungen, Cache, Log und gefundene Marker liegen in `~/.config/Genshin Map 
 
 - **Linksklick auf einen Marker:** die Fundort-Karte zeigt Foto oder Video. Klick aufs Foto vergrößert es.
 - **Rechtsklick auf einen Marker:** als gefunden markieren (oder wieder offen).
-- **Panel:** Markerarten anhaken, nach Namen suchen, Größe und Deckkraft einstellen. Es geht auch über
-  den Reiter **Marker** am rechten Kartenrand auf.
+- **Panel:** Klick auf eine Kategorie-Kachel klappt ihre Markerarten auf; anhaken, nach Namen suchen. Unten
+  unter **Einstellungen**: Größe, Deckkraft, Minimap-Marker, Screenshots und Tasten. Es geht auch über den
+  Reiter **Marker** am rechten Kartenrand auf.
 - Klicks neben die Marker gehen ganz normal ans Spiel (ziehen, zoomen, Wegpunkte setzen).
 - Außerhalb der Karte hält das Spiel die Maus fest. Dort **Alt** gedrückt halten, um im Panel zu klicken.
 
@@ -129,14 +133,19 @@ durch den geprüften vorherigen Stand und erhält Originaldateien zur Wiederhers
 eine Speicherung nicht abschließen, bleibt die App mit einer Fehlermeldung offen. Behebe das Speicherproblem
 und versuche erneut zu beenden.
 
+Bei mehreren Profilen öffnet sich **Profile & Übertragung** beim Start. Das lässt sich im Tray-Menü
+unter **Erweitert → Beim Start fragen** ändern. Beim Upgrade von der Originalversion 1.1.3 oder neuer
+werden die Profilnamen und Fundlisten beim ersten Start übernommen. Die alten Profildateien bleiben erhalten.
+
 ### Minimap
 
+- Standardmäßig aus. Einschalten im Panel unter **Einstellungen** (**Marker auf der Minimap**) oder im
+  Tray-Menü.
 - Nach dem Start des Overlays oder nach einem Teleport einmal mit **M** die Karte öffnen und wieder
   schließen. Die Karte öffnet sich auf deine Figur zentriert, so weiß das Overlay, wo du bist, und zeigt
   die angehakten Markerarten auch auf der Minimap.
 - Geh nah an einen Marker heran: Er bekommt einen Ring, und neben der Minimap erscheint ein Hinweis.
   **Alt+E** markiert ihn als gefunden. Die Taste ist nur belegt, solange der Hinweis zu sehen ist.
-- Ausschalten im Panel oder im Tray-Menü (**Marker auf der Minimap**).
 - Geprüft mit 16:9-Auflösungen im Vollbild oder randlos. Im Fenstermodus oder bei anderen
   Seitenverhältnissen (16:10, 21:9) erscheinen die Minimap-Marker eventuell noch nicht; die Marker auf
   der Karte funktionieren überall.
@@ -173,12 +182,13 @@ Tray-Menü → **Erweitert** → **Einstellungsdatei öffnen**, danach **Einstel
 
 | Schlüssel | Bedeutung |
 |---|---|
-| `hotkeys` | Tasten, z. B. `"F7"`, `"Alt+M"`, `"Ctrl+Shift+F1"` |
-| `markerSize` | Markergröße in Pixeln bei 1080p (auch im Panel) |
+| `hotkeys` | Tasten, z. B. `"F7"`, `"Alt+M"`, `"Ctrl+Shift+F1"` (einfacher: Panel → **Einstellungen**) |
+| `markerSize` | Markergröße in Pixeln bei 1080p (auch in den Panel-Einstellungen) |
 | `language` | `"de"` oder `"en"`; leer = aus dem Setup bzw. von Windows |
-| `showInCaptures` | `true` = Overlay ist in Screenshots, Aufnahmen und Streams zu sehen (auch im Panel) |
-| `minimap` | `false` = keine Marker auf der Minimap (auch im Panel und im Tray-Menü) |
+| `showInCaptures` | `true` = Overlay ist in Screenshots, Aufnahmen und Streams zu sehen (auch in den Panel-Einstellungen) |
+| `minimap` | `true` = Marker auf der Minimap, standardmäßig aus (auch in den Panel-Einstellungen und im Tray-Menü) |
 | `nearbyRadius` | Wie nah ein Marker für den Alt+E-Hinweis sein muss, in Kartenpixeln (Standard 7) |
+| `askProfile` | `false` = beim Start nicht nach dem Profil fragen (auch im Tray-Menü) |
 | `genshinPath` | Pfad zur `GenshinImpact.exe`, falls sie nicht automatisch gefunden wird |
 
 ## Datenschutz

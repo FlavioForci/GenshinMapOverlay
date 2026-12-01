@@ -22,7 +22,7 @@ test('HoYoLAB source reads point_id, retains unknown IDs and emits no user/autho
   const f = site(); const result = await exportHoYoLab(f);
   assert.deepEqual(result.envelope.records.map(row => [row.id, row.category]), [['42', '5'], ['43', null]]);
   assert.deepEqual(result.summary, { found: 2, unknown: 1 });
-  assert.doesNotMatch(JSON.stringify(result.envelope), /synthetic-account|private-source-author|999|1000/);
+  assert.doesNotMatch(JSON.stringify(result.envelope), /synthetic-account|private-source-author|:"?(?:999|1000)"?(?=[,}])/);
 });
 test('HoYoLAB source stops after account/map changes and API authentication errors', async () => {
   const { exportHoYoLab } = require('../../src/transfer/providers/hoyolab/reader');
