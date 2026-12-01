@@ -269,8 +269,8 @@ function decodeMarkers(json, names, lang = 'de') {
     ids[i] = running;
   }
 
-  const local = names[lang] || {};
-  const en = names.en || {};
+  const local = names?.[lang] || {};
+  const en = names?.en || {};
   const typeIndex = new Map();
   const types = [];
   const keep = [];
