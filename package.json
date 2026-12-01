@@ -1,11 +1,11 @@
 {
   "name": "genshin-map-overlay",
   "productName": "Genshin Map Overlay",
-  "version": "1.1.2",
+  "version": "1.1.5",
   "private": true,
   "author": "Genshin Map Overlay",
   "description": "Shows interactive map markers on the Genshin Impact in-game map via image recognition, without touching the game.",
-  "homepage": "https://github.com/FlavioForci/GenshinMapOverlay",
+  "homepage": "https://github.com/mikilimj/GenshinMapOverlay",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -94,7 +94,8 @@
       "category": "Utility",
       "executableName": "genshin-map-overlay",
       "maintainer": "FlavioForci <185372134+FlavioForci@users.noreply.github.com>",
-      "artifactName": "GenshinMapOverlay-${version}-linux-${arch}.${ext}"
+      "artifactName": "GenshinMapOverlay-${version}-linux-${arch}.${ext}",
+      "syncDesktopName": true
     }
   },
   "devDependencies": {
@@ -103,7 +104,7 @@
     "jpeg-js": "^0.4.4",
     "pngjs": "^7.0.0",
     "sharp": "^0.35.5",
-    "wrangler": "^4.35.0"
+    "wrangler": "^4.152.0"
   },
   "dependencies": {
     "@techstark/opencv-js": "^5.0.0-release.1"
@@ -114,5 +115,6 @@
     "esbuild@0.25.4": true,
     "sharp@0.33.5": true,
     "workerd@1.20250906.0": true
-  }
+  },
+  "desktopName": "genshin-map-overlay.desktop"
 }

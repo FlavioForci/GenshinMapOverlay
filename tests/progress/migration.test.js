@@ -8,7 +8,7 @@ const os = require('node:os');
 const Module = require('node:module');
 const { ProgressRepository } = require('../../src/progress/repository');
 const { foundIds } = require('../../src/progress/merge');
-const { ACTOR_A, PROFILE_A } = require('./helpers');
+const { ACTOR_A, PROFILE_A, PROFILE_B } = require('./helpers');
 const { migrateLegacy } = require('../../src/progress/migration');
 
 // Only Electron's app path is replaced; every config and migration IO uses real temp files.
@@ -75,6 +75,27 @@ test('restart cannot duplicate the migrated profile or import later legacy edits
   const twice = await migrateLegacy({ repository: reopened, userData: f.userData, uuid: () => { throw Error('must not create'); }, readFile: async () => { throw Error('must not reread'); } });
   assert.equal(Object.keys(twice.state.profiles).length, 1);
   assert.deepEqual(twice, once);
+});
+
+test('migration imports upstream profile names, separate found lists and the active selection', async t => {
+  const f = await setup(t);
+  const registry = path.join(f.userData, 'profiles.json');
+  const secondFile = path.join(f.userData, 'found-2.json');
+  const original = '{"active":"2","next":3,"list":[{"id":"1","name":""},{"id":"2","name":"Second account"}]}';
+  await writeLegacy(f);
+  await fs.writeFile(registry, original);
+  await fs.writeFile(secondFile, '{"ids":[99]}');
+
+  const ids = [PROFILE_A, PROFILE_B];
+  const after = await migrateLegacy({ ...f, uuid: () => ids.shift() });
+  assert.equal(after.state.profiles[PROFILE_A].name.value, 'Profile 1');
+  assert.deepEqual(foundIds(after.state.profiles[PROFILE_A]), [42, 43]);
+  assert.equal(after.selectedProfileId, PROFILE_B);
+  assert.equal(selected(after).name.value, 'Second account');
+  assert.deepEqual(foundIds(selected(after)), [99]);
+  assert.deepEqual(selected(after).enabledTypes.value, ['o5', 'o6']);
+  assert.equal(await fs.readFile(registry, 'utf8'), original);
+  assert.equal(await fs.readFile(secondFile, 'utf8'), '{"ids":[99]}');
 });
 
 for (const [label, found, settings] of [

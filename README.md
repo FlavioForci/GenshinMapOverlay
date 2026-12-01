@@ -4,7 +4,7 @@ Every map marker, right on your **in-game map**. Press **M** in Genshin Impact a
 chests, oculi, puzzles and 690 more marker types onto the map, with a photo of every spot. It follows
 when you drag and zoom, and it never touches the game.
 
-**[Download the latest version](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest)** ·
+**[Download for Linux](https://github.com/mikilimj/GenshinMapOverlay/releases/latest)** · [Upstream downloads](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest) ·
 [Website](https://genshin-map-overlay.pages.dev) · [Discord](https://discord.gg/TaKd4BU8f) ·
 [Support on Ko-fi](https://ko-fi.com/s/819525a108)
 
@@ -13,9 +13,11 @@ Deutsche Anleitung: [README.de.md](README.de.md)
 ## Features
 
 - Markers on the in-game map, placed by image recognition. They follow while you drag and zoom.
-- Markers on the minimap too, while you explore. Walk up to one and press **Alt+E** to mark it as found.
+- Markers on the minimap too, while you explore (switch on under **Settings**). Walk up to one and press **Alt+E**
+  to mark it as found.
 - Click a marker for the community's top-voted photo of the spot, plus a video where there is one.
 - Right-click marks a marker as found. Hide found ones with one key and see your progress per type.
+- Profiles: a separate list of found markers for each account, with automatic backups.
 - 690+ marker types in categories, with search.
 - Hotkeys that work in game, English and German, scales with your resolution up to 4K.
 
@@ -64,11 +66,14 @@ yet, so please report anything odd on [Discord](https://discord.gg/TaKd4BU8f). G
 only through Wine or Proton. HoYoverse doesn't support that officially, regardless of the overlay.
 
 1. Download `GenshinMapOverlay-<version>-linux-x86_64.AppImage` from
-   [Releases](https://github.com/FlavioForci/GenshinMapOverlay/releases/latest), make it executable
-   (`chmod +x GenshinMapOverlay-*.AppImage`) and start it. AppImages need FUSE 2: on Ubuntu 22.04
+   [Releases](https://github.com/mikilimj/GenshinMapOverlay/releases/latest), make it executable
+   (`chmod +x GenshinMapOverlay-*.AppImage`) and run it (for example, `./GenshinMapOverlay-1.1.5-linux-x86_64.AppImage`).
+   AppImages need FUSE 2: on Ubuntu 22.04
    `sudo apt install libfuse2`, on Ubuntu 24.04 `sudo apt install libfuse2t64`.
+   To launch without FUSE, add `--appimage-extract-and-run` to the launch command.
    On Debian/Ubuntu you can install `GenshinMapOverlay-<version>-linux-amd64.deb` instead
-   (`sudo apt install ./GenshinMapOverlay-*-linux-amd64.deb`) and start it from the app menu.
+   (`sudo apt install ./GenshinMapOverlay-*-linux-amd64.deb`) and start it from the app menu or with
+   `genshin-map-overlay`.
 2. The overlay sits in the system tray. On GNOME this needs the extension **AppIndicator and
    KStatusNotifierItem Support** (Ubuntu has it built in). Without a tray, the hotkeys and the
    **Markers** tab on the map still work. Quit with `pkill -f genshin-map-overlay`.
@@ -92,7 +97,7 @@ Limits on Linux:
 - **Start Genshin borderless** and the hotkey helper are Windows-only.
 - Not tested yet: several monitors, Gamescope, Wine's virtual desktop, typing in the panel search.
 
-Settings, cache, log and found markers are in `~/.config/Genshin Map Overlay`. Tray menu →
+Settings, cache, logs and profile progress are in `${XDG_CONFIG_HOME:-$HOME/.config}/Genshin Map Overlay`. Tray menu →
 **Start on login** adds the overlay to `~/.config/autostart`.
 
 ## How to use it
@@ -108,7 +113,8 @@ Settings, cache, log and found markers are in `~/.config/Genshin Map Overlay`. T
 
 - **Left-click a marker:** the spot card opens with the photo or video. Click the photo to enlarge it.
 - **Right-click a marker:** mark it as found (or not found again).
-- **Panel:** tick which marker types to show, search by name, set size and opacity.
+- **Panel:** pick a category tile to unfold its marker types, tick which ones to show, search by name.
+  **Settings** at the bottom: size, opacity, minimap markers, screenshots and keys.
   You can also open it with the **Markers** tab on the right edge of the map.
 - Clicks next to markers go to the game as usual (drag, zoom, set waypoints).
 - Outside the map the game locks the mouse. Hold **Alt** to click in the panel there.
@@ -133,6 +139,10 @@ without restoring older progress. **Restore last good backup** explicitly replac
 the validated previous save and preserves original files for recovery. If quitting cannot finish a save,
 the app stays open with an error; resolve the storage problem and quit again.
 
+With multiple profiles, the app opens **Profiles & transfers** on startup. Change this under
+**Advanced → Ask on start** in the tray menu. When upgrading from upstream 1.1.3 or later,
+the first run also imports named profiles and their found markers. The old profile files stay in place.
+
 ## Local map progress files
 
 **Profiles & transfers** can preview, import and export normalized local transfer JSON files.
@@ -140,20 +150,19 @@ Imports add confirmed found marks to a new profile by default; merging into the 
 is explicit. Review the counts, coverage and exclusion report before applying. Portable profile
 backups also carry local transfer attachments, including unknown source records.
 
-Website automation for AppSample, international HoYoLAB, MapGenie, Kongying and BWIKI remains
-pending. All ten bundled site scripts currently report the reason and stop; no production site
-adapters or cross-provider mapping packs are installed. No Google sign-in or live Drive sync is
-included. See the [local transfer guide and dated support matrix](docs/map-transfers.md) for file
-formats, undo/retry/recovery behavior, browser limits and remaining acceptance gates.
+Source export scripts are available for AppSample, international HoYoLAB, Kongying and BWIKI.
+Cross-provider imports cover reviewed markers. See the [transfer guide](docs/map-transfers.md)
+for compatibility, coverage and current browser testing status.
 
 ### Minimap
 
+- Off by default. Switch it on in the panel under **Settings** (**Markers on the minimap**) or in the
+  tray menu.
 - After starting the overlay or after a teleport, open the map once with **M** and close it again.
   The map opens centered on you, so the overlay knows where you are and shows the ticked marker
   types on the minimap.
 - Walk close to a marker: it gets a ring and a prompt appears next to the minimap. **Alt+E** marks it
   as found. The key is only taken while the prompt shows.
-- Switch it off in the panel or in the tray menu (**Markers on the minimap**).
 - Tested at 16:9 resolutions in fullscreen or borderless. In window mode or at other aspect ratios
   (16:10, 21:9) the minimap markers may not show yet; the map markers work everywhere.
 
@@ -189,12 +198,13 @@ Tray menu → **Advanced** → **Open settings file**, then **Reload settings**.
 
 | Key | Meaning |
 |---|---|
-| `hotkeys` | Keys, e.g. `"F7"`, `"Alt+M"`, `"Ctrl+Shift+F1"` |
-| `markerSize` | Marker size in pixels at 1080p (also in the panel) |
+| `hotkeys` | Keys, e.g. `"F7"`, `"Alt+M"`, `"Ctrl+Shift+F1"` (easier: panel → **Settings**) |
+| `markerSize` | Marker size in pixels at 1080p (also in the panel settings) |
 | `language` | `"en"` or `"de"`; empty = from the setup or Windows |
-| `showInCaptures` | `true` = overlay shows up in screenshots, recordings and streams (also in the panel) |
-| `minimap` | `false` = no markers on the minimap (also in the panel and tray menu) |
+| `showInCaptures` | `true` = overlay shows up in screenshots, recordings and streams (also in the panel settings) |
+| `minimap` | `true` = markers on the minimap, off by default (also in the panel settings and tray menu) |
 | `nearbyRadius` | How close a marker must be for the Alt+E prompt, in map pixels (default 7) |
+| `askProfile` | `false` = don't open profiles on start (also in the tray menu) |
 | `genshinPath` | Path to `GenshinImpact.exe` if it isn't found automatically |
 
 ## Privacy

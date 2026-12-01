@@ -30,6 +30,8 @@ const IS_MAC = process.platform === 'darwin';
 const IS_LINUX = process.platform === 'linux';
 // Wie WebRTC: Wayland-Sitzung → Aufnahme übers PipeWire-Portal, auch unter XWayland
 const IS_WAYLAND = IS_LINUX && process.env.XDG_SESSION_TYPE === 'wayland' && !!process.env.WAYLAND_DISPLAY;
+// Windows fragt beim Klick, ob das Fenster aktiv werden soll
+const WM_MOUSEACTIVATE = 0x0021;
 
 let cfg;
 let lang = 'en';
@@ -56,6 +58,8 @@ const state = {
   helperConnected: false,
   // Marker-Id, die das Overlay gerade „in der Nähe“ anbietet (Nähe-Taste), sonst null
   nearby: null,
+  // Panel nimmt gerade eine neue Taste auf: Kürzel solange abgemeldet
+  keyCapture: false,
 };
 
 const tr = (key, params) => I18n.t(lang, key, params);
@@ -234,6 +238,7 @@ async function start() {
   registerHotkeys();
   checkScreenPermission();
   checkLinuxSession();
+  if (cfg.askProfile && progressRuntime.service.snapshot().profiles.length > 1) openProfileSettings();
   // AppImage: nach Update/Verschieben den Autostart auf die aktuelle Datei zeigen lassen
   if (IS_LINUX && app.isPackaged && isAutostart()) setAutostart(true);
 
@@ -345,8 +350,17 @@ function createOverlay() {
   overlayWin.webContents.on('will-attach-webview', event => event.preventDefault());
   overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   overlayWin.loadFile(path.join(__dirname, 'overlay', 'index.html'));
+  // Kommt nur an, wenn Chromiums Kindfenster fehlt: dann verschluckt das Overlay jeden Klick
+  if (IS_WIN) overlayWin.hookWindowMessage(WM_MOUSEACTIVATE, () => setTimeout(repairOverlay, 0));
   overlayWin.webContents.on('did-finish-load', () => {
     if (!localProgressWindow(overlayWin, OVERLAY_DOCUMENT)) return;
+    log('overlay: renderer loaded');
+    if (state.keyCapture) {
+      state.keyCapture = false;
+      registerHotkeys();
+    }
+    // Neue Seite fängt nichts, alter Fang-Zustand darf nicht hängen bleiben
+    overlayWin.setIgnoreMouseEvents(true, { forward: true });
     sendToOverlay('settings', publicSettings());
     sendToOverlay('progress:snapshot', progressRuntime.service.snapshot());
     sendToOverlay('tracker:status', localizedStatus());
@@ -372,6 +386,28 @@ function showOverlay() {
   // Windows kürzt neue Fenster auf den Bereich über der Taskleiste → nochmal setzen
   placeOverlay();
   keepOnTop();
+  // Nach hide() fehlt Chromiums Kindfenster über der Seite, dann verschluckt das Overlay
+  // jeden Klick (WM_MOUSEACTIVATE). Nur neu laden bringt es zurück
+  if (IS_WIN && overlayWasHidden) {
+    overlayWasHidden = false;
+    overlayWin.webContents.reload();
+  }
+}
+
+let overlayWasHidden = false;
+function hideOverlay() {
+  if (!alive(overlayWin)) return;
+  overlayWin.hide();
+  overlayWasHidden = true;
+}
+
+// Fehlt das Kindfenster doch (z. B. nach Dialogen im Spiel): Seite neu laden, höchstens alle 5 s
+let lastRepair = 0;
+function repairOverlay() {
+  if (!alive(overlayWin) || !overlayWin.isVisible() || Date.now() - lastRepair < 5000) return;
+  lastRepair = Date.now();
+  log('overlay: Klick kam nicht an (WM_MOUSEACTIVATE) – Seite neu geladen');
+  overlayWin.webContents.reload();
 }
 
 // Aufnahmeschutz mit auffrischen: ging nach Auflösungswechseln verloren, dann sieht der Tracker die eigenen Marker
@@ -458,6 +494,9 @@ function publicSettings() {
   return {
     language: lang,
     hotkeys: cfg.hotkeysEnabled ? cfg.hotkeys : {},
+    // Belegung fürs Einstellungen-Panel, auch wenn Hotkeys aus sind
+    keybinds: cfg.hotkeys,
+    hotkeysEnabled: cfg.hotkeysEnabled,
     hotkeyErrors: state.hotkeyErrors.map((name) => cfg.hotkeys[name]),
     showInCaptures: cfg.showInCaptures,
     // Linux kennt keinen Aufnahmeschutz → Schalter im Panel ausblenden
@@ -535,8 +574,8 @@ function setActive(on) {
   if (on) {
     showOverlay();
     notify(tr('notice.overlayOn'));
-  } else if (alive(overlayWin)) {
-    overlayWin.hide();
+  } else {
+    hideOverlay();
   }
 }
 
@@ -678,7 +717,7 @@ function markNearby() {
 
 // Nähe-Taste nur, solange das Overlay einen Marker anbietet: sonst bleibt sie für Spiel und andere Programme frei
 function activeHotkeys() {
-  if (!cfg.hotkeysEnabled) return {};
+  if (!cfg.hotkeysEnabled || state.keyCapture) return {};
   const { markNearby: nearbyKey, ...rest } = cfg.hotkeys;
   return state.nearby !== null && cfg.active && nearbyKey ? { ...rest, markNearby: nearbyKey } : rest;
 }
@@ -854,6 +893,12 @@ function updateTrayMenu() {
           },
         },
         { type: 'separator' },
+        {
+          label: tr('profile.ask'),
+          type: 'checkbox',
+          checked: cfg.askProfile,
+          click: item => updateSettings({ askProfile: item.checked }),
+        },
         { label: tr('tray.openSettings'), click: () => shell.openPath(config.ensureFile()) },
         { label: tr('tray.reloadSettings'), click: reloadSettings },
       ],
@@ -878,7 +923,40 @@ ipcMain.on('overlay:mouse', (event, capture) => {
   overlayWin.setIgnoreMouseEvents(!capture, { forward: true });
 });
 
-// Fokus nur fürs Suchfeld, danach zurück ans Spiel
+// Tasten im Panel ändern. F-Tasten allein, sonst mit Modifier (die Taste fehlte sonst im Spiel);
+// von anderen Programmen belegt zeigt registerHotkeys als Fehler
+const HOTKEY_NAMES = Object.keys(config.DEFAULTS.hotkeys);
+const ACCELERATOR = /^((Ctrl|Alt|Shift|Super)\+)*(F([1-9]|1\d|2[0-4])|[A-Z0-9]|num[0-9]|numadd|numsub|nummult|numdiv|numdec|Up|Down|Left|Right|Space|Tab|Insert|Delete|Home|End|PageUp|PageDown|Backspace|[-=[\]\\;',./`])$/;
+
+function validAccelerator(accel) {
+  return ACCELERATOR.test(accel) && (accel.includes('+') || /^F\d+$/.test(accel)) && accel !== 'Alt+F4';
+}
+
+ipcMain.handle('overlay:hotkey', (event, name, accelerator) => {
+  if (!fromOverlay(event) || !HOTKEY_NAMES.includes(name) || typeof accelerator !== 'string') return { error: 'invalid' };
+  if (accelerator && !validAccelerator(accelerator)) return { error: 'invalid' };
+  const other = accelerator && HOTKEY_NAMES.find((n) => n !== name && cfg.hotkeys[n] === accelerator);
+  if (other) return { error: 'taken', other };
+  log(`hotkeys: ${name} = ${accelerator || '(keine)'}`);
+  updateSettings({ hotkeys: { ...cfg.hotkeys, [name]: accelerator } });
+  registerHotkeys();
+  return { ok: true };
+});
+
+ipcMain.handle('overlay:hotkeys-reset', (event) => {
+  if (!fromOverlay(event)) return null;
+  updateSettings({ hotkeys: { ...config.DEFAULTS.hotkeys } });
+  registerHotkeys();
+  return { ok: true };
+});
+
+ipcMain.on('overlay:key-capture', (event, on) => {
+  if (!fromOverlay(event) || state.keyCapture === !!on) return;
+  state.keyCapture = !!on;
+  registerHotkeys();
+});
+
+// Fokus nur fürs Suchfeld und die Tastenaufnahme, danach zurück ans Spiel
 ipcMain.on('overlay:keyboard', (event, wanted) => {
   if (!fromOverlay(event)) return;
   overlayWin.setFocusable(wanted);

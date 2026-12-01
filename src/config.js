@@ -18,6 +18,8 @@ const DEFAULTS = {
   },
   hotkeysEnabled: true,
   active: true,
+  // Beim Start fragen, mit welchem Profil (eigene Fundliste) gespielt wird
+  askProfile: true,
   // null = Setup bzw. Windows-Sprache
   language: null,
   // Oculi. Teleporter/Statuen nicht, die zeigt die Ingame-Karte schon
@@ -25,8 +27,9 @@ const DEFAULTS = {
   hideFound: DEFAULT_PROFILE_PREFERENCES.hideFound,
   // false: Overlay fehlt in Aufnahmen, stört so auch den Tracker nicht
   showInCaptures: false,
-  // Marker auf der Minimap (Weltansicht); „in der Nähe“-Hinweis bis zu so vielen Kartenpixeln (z13)
-  minimap: true,
+  // Marker auf der Minimap (Weltansicht), aus: nur für 16:9 geprüft, an im Panel unter Einstellungen.
+  // „In der Nähe“-Hinweis bis zu so vielen Kartenpixeln (z13)
+  minimap: false,
   nearbyRadius: 7,
   opacity: 1,
   opacitySteps: [1, 0.75, 0.5],
@@ -103,8 +106,9 @@ function save(cfg) {
       out[key] = value;
     }
   }
-  fs.mkdirSync(path.dirname(filePath()), { recursive: true });
-  fs.writeFileSync(filePath(), JSON.stringify(out, null, 2), 'utf8');
+  const file = filePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(out, null, 2), 'utf8');
 }
 
-module.exports = { load, save, filePath, ensureFile, DEFAULT_PROFILE_PREFERENCES };
+module.exports = { load, save, filePath, ensureFile, DEFAULTS, DEFAULT_PROFILE_PREFERENCES };
