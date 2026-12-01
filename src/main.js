@@ -2,35 +2,51 @@
 // Kein Zugriff aufs Spiel, keine Eingaben. Hotkeys per RegisterHotKey, kein Tastatur-Hook.
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('node:url');
 const { spawn, spawnSync } = require('child_process');
 const {
-  app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, Tray, nativeImage, screen, session, shell, systemPreferences,
+  app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, Tray, nativeImage, screen, session, shell, systemPreferences, dialog,
 } = require('electron');
 const config = require('./config');
 const I18n = require('./shared/i18n');
 const { DataStore } = require('./data/store');
-const { FoundStore } = require('./data/found');
-const { ProfileStore } = require('./data/profiles');
-const backup = require('./data/backup');
+const { createProgressRuntime } = require('./progress/runtime');
+const { registerProgressIpc } = require('./progress/ipc');
+const { createTransferRuntime } = require('./transfer/runtime');
+const { canonicalCatalog } = require('./transfer/catalog');
+const { createQuitGuard, createRendererQuitDrain } = require('./progress/app-lifecycle');
+const { createClientProgressBarrier } = require('./progress/client-barrier');
+const { createSettingsWindow, createSettingsWindowOwner } = require('./settings/window');
 const TILESET = require('./data/tileset');
 const hotkeyHelper = require('./hotkey-helper');
 
 const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.png');
+const OVERLAY_DOCUMENT = pathToFileURL(path.join(__dirname, 'overlay/index.html')).href;
+const SETTINGS_DOCUMENT = pathToFileURL(path.join(__dirname, 'settings/index.html')).href;
 // Windows: Admin-/UIPI-Themen, Tasten-Helfer, Genshin-Start. macOS: Panel über Vollbild, Aufnahme-Freigabe
+// Linux: X11/XWayland statt Wayland, Autostart per .desktop-Datei, kein Aufnahmeschutz
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
+const IS_LINUX = process.platform === 'linux';
+// Wie WebRTC: Wayland-Sitzung → Aufnahme übers PipeWire-Portal, auch unter XWayland
+const IS_WAYLAND = IS_LINUX && process.env.XDG_SESSION_TYPE === 'wayland' && !!process.env.WAYLAND_DISPLAY;
 // Windows fragt beim Klick, ob das Fenster aktiv werden soll
 const WM_MOUSEACTIVATE = 0x0021;
 
 let cfg;
 let lang = 'en';
 let store;
-let profiles;
-let found;
+let progressRuntime;
+let progressInitialization;
+let disposeProgressIpc;
+let transferRuntime;
+let transferCatalog = null;
+const settingsOwner = createSettingsWindowOwner({
+  createWindow: onClosed => createSettingsWindow({ BrowserWindow, onClosed, getLanguage: () => lang }),
+});
 let markerData = null;
 let overlayWin;
 let trackerWin;
-let profileWin = null;
 let tray;
 let quitting = false;
 let saveTimer;
@@ -90,8 +106,27 @@ function log(text) {
 
 // ---------- Start ----------
 
+// Linux unter Wayland: einmal mit --ozone-platform=x11 neu starten (XWayland).
+// - nur dort gehen Fensterposition, „immer oben“, Durchklicken, Cursorabfrage und Hotkeys
+// - Schalter wirkt nur beim Prozessstart, app.commandLine kommt zu spät
+// - eigener --ozone-platform beim Start (z. B. =wayland) hat Vorrang
+function relaunchOnX11() {
+  if (!IS_WAYLAND || !process.env.DISPLAY || process.argv.some((a) => a.startsWith('--ozone-platform'))) return false;
+  // AppImage: die Datei selbst neu starten, der Mount-Ordner verschwindet mit diesem Prozess
+  const exe = process.env.APPIMAGE || process.execPath;
+  try {
+    spawn(exe, [...process.argv.slice(1), '--ozone-platform=x11'], { detached: true, stdio: 'ignore' }).unref();
+    return true;
+  } catch {
+    // Neustart nicht möglich → so weiter wie gestartet
+    return false;
+  }
+}
+
 if (hotkeyHelper.isHelperProcess()) {
   hotkeyHelper.runHelper();
+} else if (relaunchOnX11()) {
+  app.exit(0);
 } else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -99,11 +134,59 @@ if (hotkeyHelper.isHelperProcess()) {
   app.whenReady().then(start);
 }
 
-app.on('before-quit', () => {
-  quitting = true;
-  timers.forEach((timer) => clearInterval(timer));
-  if (found) found.flush();
+const overlayProgressDrain = createRendererQuitDrain({
+  ipcMain,
+  getClients: () => [{ window: overlayWin, url: OVERLAY_DOCUMENT }],
 });
+const rendererQuitDrain = createRendererQuitDrain({
+  ipcMain,
+  getClients: () => [
+    { window: overlayWin, url: OVERLAY_DOCUMENT },
+    { window: settingsOwner.current(), url: SETTINGS_DOCUMENT },
+  ],
+});
+// One FIFO owns both drain lifecycles. Profile commands prepare only overlay:
+// preparing the settings initiator here would wait on its own pending command.
+const progressBarrier = createClientProgressBarrier({
+  overlayDrain: overlayProgressDrain,
+  quitDrain: {
+    async prepare() {
+      // Startup can create overlay after initialization. Capture clients only
+      // after that continuation; shutdown has already closed barrier acceptance.
+      if (progressInitialization) await progressInitialization;
+      await rendererQuitDrain.prepare();
+    },
+    resume: () => rendererQuitDrain.resume(),
+    dispose: () => rendererQuitDrain.dispose(),
+  },
+});
+function localProgressWindow(window, url) {
+  return alive(window) && !window.webContents.isDestroyed() && window.webContents.getURL() === url;
+}
+function openProfileSettings() {
+  if (progressBarrier.active()) return;
+  return settingsOwner.open();
+}
+const quitGuard = createQuitGuard({
+  shutdown: () => progressBarrier.shutdown(async () => {
+    const runtime = progressRuntime || (progressInitialization && await progressInitialization);
+    if (runtime) await runtime.shutdown();
+  }),
+  quit: () => app.quit(),
+  onReady: () => {
+    quitting = true;
+    timers.forEach(timer => clearInterval(timer));
+    clearTimeout(saveTimer);
+    if (disposeProgressIpc) disposeProgressIpc();
+    if (transferRuntime) transferRuntime.dispose();
+    progressBarrier.dispose();
+  },
+  onError: () => {
+    notify(tr('profiles.quitFailed'));
+    dialog.showErrorBox(tr('profiles.title'), tr('profiles.quitFailed'));
+  },
+});
+app.on('before-quit', event => { void quitGuard.beforeQuit(event); });
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', () => {});
 
@@ -122,12 +205,29 @@ function resolveLanguage() {
 async function start() {
   Menu.setApplicationMenu(null);
   if (IS_MAC) app.dock.hide();
-  cfg = config.load();
+  cfg = config.load({ preserveMalformed: true });
   lang = resolveLanguage();
   if (cfg.tileset) Object.assign(TILESET, cfg.tileset);
   store = new DataStore(path.join(app.getPath('userData'), 'cache'), TILESET, cfg.serverUrl);
-  profiles = new ProfileStore(app.getPath('userData'));
-  openFound();
+  progressInitialization = createProgressRuntime({ app, log, onSnapshot: snapshot => {
+    sendToOverlay('progress:snapshot', snapshot);
+    const settingsWindow = settingsOwner.current();
+    if (localProgressWindow(settingsWindow, SETTINGS_DOCUMENT)) settingsWindow.webContents.send('progress:snapshot', snapshot);
+  } });
+  progressRuntime = await progressInitialization;
+  disposeProgressIpc = registerProgressIpc({
+    ipcMain, service: progressRuntime.service,
+    getOverlayWindow: () => localProgressWindow(overlayWin, OVERLAY_DOCUMENT) ? overlayWin : null,
+    getSettingsWindow: () => localProgressWindow(settingsOwner.current(), SETTINGS_DOCUMENT) ? settingsOwner.current() : null,
+    openSettings: openProfileSettings, dialogs: dialog,
+    retryLocal: () => progressRuntime.retryLocal(),
+    withProgressBarrier: operation => progressBarrier.run(operation),
+  });
+  transferRuntime = createTransferRuntime({
+    progress: progressRuntime.service, getCatalog: () => transferCatalog,
+    getSettingsWindow: () => localProgressWindow(settingsOwner.current(), SETTINGS_DOCUMENT) ? settingsOwner.current() : null,
+    ipcMain, dialogs: dialog, withProgressBarrier: operation => progressBarrier.run(operation),
+  });
   state.isAdmin = isAdmin();
   log(`start: Version ${app.getVersion()}, Electron ${process.versions.electron}, Sprache ${lang}, Admin ${state.isAdmin}, Bildschirme ${screen.getAllDisplays().map((d) => `${d.id}:${d.size.width}x${d.size.height}@${d.scaleFactor}`).join(' ')}`);
 
@@ -137,7 +237,10 @@ async function start() {
   createTray();
   registerHotkeys();
   checkScreenPermission();
-  if (cfg.askProfile) showProfiles();
+  checkLinuxSession();
+  if (cfg.askProfile && progressRuntime.service.snapshot().profiles.length > 1) openProfileSettings();
+  // AppImage: nach Update/Verschieben den Autostart auf die aktuelle Datei zeigen lassen
+  if (IS_LINUX && app.isPackaged && isAutostart()) setAutostart(true);
 
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, () => {
@@ -173,9 +276,26 @@ function checkScreenPermission() {
   if (status !== 'granted') notify(tr('notice.macScreenPermission'));
 }
 
+// Linux: reines Wayland → Overlay eingeschränkt. Wayland-Sitzung → Portal fragt nach dem Bildschirm
+function checkLinuxSession() {
+  if (!IS_LINUX) return;
+  const nativeWayland = IS_WAYLAND && !process.argv.includes('--ozone-platform=x11');
+  log(`Linux: Sitzung ${process.env.XDG_SESSION_TYPE || '?'}, Desktop ${process.env.XDG_CURRENT_DESKTOP || '?'}, natives Wayland ${nativeWayland}`);
+  if (nativeWayland) notify(tr('notice.linuxWayland'));
+  else if (IS_WAYLAND && cfg.active) notify(tr('notice.linuxPortal'));
+}
+
 async function loadMarkerData(force) {
   try {
-    markerData = await store.loadMarkers({ force, lang });
+    const loaded = await store.loadMarkers({ force, lang });
+    // Build after data loads, never per transfer request. Semantic fingerprints
+    // ignore translated labels; raw marker levels are not verified floors.
+    if (loaded !== markerData) {
+      const catalog = canonicalCatalog(loaded);
+      if (transferCatalog?.fingerprint !== catalog.fingerprint) transferRuntime?.controller.invalidatePreview();
+      transferCatalog = catalog;
+    }
+    markerData = loaded;
     sendToOverlay('data:markers', markerData);
     if (force) notify(tr('notice.dataUpdated'));
   } catch (err) {
@@ -202,6 +322,7 @@ function createOverlay() {
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
+    // Linux (X11): nicht fokussierbar = override-redirect, liegt am Fenstermanager vorbei oben
     focusable: false,
     // macOS: NSPanel, kann über Vollbild-Apps liegen
     ...(IS_MAC ? { type: 'panel' } : {}),
@@ -221,12 +342,19 @@ function createOverlay() {
   overlayWin.setAlwaysOnTop(true, 'screen-saver');
   if (IS_MAC) overlayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   overlayWin.setIgnoreMouseEvents(true, { forward: true });
-  // Aus Aufnahmen ausblenden, sonst sieht der Tracker die eigenen Marker
+  // Aus Aufnahmen ausblenden, sonst sieht der Tracker die eigenen Marker (Linux: nicht möglich)
   overlayWin.setContentProtection(!cfg.showInCaptures);
+  const fixedNavigation = (event, url) => { if (url !== OVERLAY_DOCUMENT) event.preventDefault(); };
+  overlayWin.webContents.on('will-navigate', fixedNavigation);
+  overlayWin.webContents.on('will-redirect', fixedNavigation);
+  overlayWin.webContents.on('will-attach-webview', event => event.preventDefault());
+  overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   overlayWin.loadFile(path.join(__dirname, 'overlay', 'index.html'));
   // Kommt nur an, wenn Chromiums Kindfenster fehlt: dann verschluckt das Overlay jeden Klick
   if (IS_WIN) overlayWin.hookWindowMessage(WM_MOUSEACTIVATE, () => setTimeout(repairOverlay, 0));
   overlayWin.webContents.on('did-finish-load', () => {
+    if (!localProgressWindow(overlayWin, OVERLAY_DOCUMENT)) return;
+    log('overlay: renderer loaded');
     if (state.keyCapture) {
       state.keyCapture = false;
       registerHotkeys();
@@ -234,7 +362,7 @@ function createOverlay() {
     // Neue Seite fängt nichts, alter Fang-Zustand darf nicht hängen bleiben
     overlayWin.setIgnoreMouseEvents(true, { forward: true });
     sendToOverlay('settings', publicSettings());
-    sendToOverlay('found:all', found.list());
+    sendToOverlay('progress:snapshot', progressRuntime.service.snapshot());
     sendToOverlay('tracker:status', localizedStatus());
     if (markerData) sendToOverlay('data:markers', markerData);
     for (const text of pendingNotices) sendToOverlay('notice', text);
@@ -287,8 +415,6 @@ function keepOnTop() {
   if (!alive(overlayWin) || !overlayWin.isVisible()) return;
   overlayWin.setAlwaysOnTop(true, 'screen-saver');
   overlayWin.setContentProtection(!cfg.showInCaptures);
-  // Profil-Abfrage bleibt über dem Overlay
-  if (alive(profileWin) && profileWin.isVisible()) profileWin.moveTop();
 }
 
 // Genshin (Admin) vorne → forward-Mausereignisse fehlen, Cursor daher selbst abfragen.
@@ -326,6 +452,9 @@ function createTracker() {
   });
 }
 
+// Wayland: Portal-Auswahl merken, sonst fragt der Systemdialog bei jedem Neustart der Aufnahme
+let portalSource = null;
+
 // Nur der Tracker darf aufnehmen, ohne Dialog den Bildschirm des Overlays
 function setupCapture() {
   session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
@@ -336,11 +465,17 @@ function setupCapture() {
       callback({});
       return;
     }
+    if (portalSource) {
+      callback({ video: portalSource });
+      return;
+    }
     try {
+      // Wayland: zeigt den Portal-Dialog, liefert nur die gewählte Quelle ohne display_id
       const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
       const wanted = String(targetDisplay().id);
       const source = sources.find((s) => s.display_id === wanted) || sources[0];
       log(`capture: ${sources.length} Bildschirme, gewählt ${source ? `${source.id} (display ${source.display_id})` : 'keiner'}, gesucht display ${wanted}`);
+      if (IS_WAYLAND && source) portalSource = source;
       callback(source ? { video: source } : {});
     } catch (err) {
       log(`capture: getSources fehlgeschlagen – ${err && err.stack ? err.stack : err}`);
@@ -363,15 +498,14 @@ function publicSettings() {
     keybinds: cfg.hotkeys,
     hotkeysEnabled: cfg.hotkeysEnabled,
     hotkeyErrors: state.hotkeyErrors.map((name) => cfg.hotkeys[name]),
-    enabledTypes: cfg.enabledTypes,
-    hideFound: cfg.hideFound,
     showInCaptures: cfg.showInCaptures,
+    // Linux kennt keinen Aufnahmeschutz → Schalter im Panel ausblenden
+    captureProtection: !IS_LINUX,
     minimap: cfg.minimap,
     nearbyRadius: cfg.nearbyRadius,
     opacity: cfg.opacity,
     markerSize: cfg.markerSize,
     active: cfg.active,
-    profile: profileName(profiles.active),
   };
 }
 
@@ -389,6 +523,7 @@ function trackerSettings() {
 }
 
 function sendToOverlay(channel, payload) {
+  if (channel === 'progress:snapshot' && !localProgressWindow(overlayWin, OVERLAY_DOCUMENT)) return;
   if (alive(overlayWin)) overlayWin.webContents.send(channel, payload);
 }
 
@@ -399,7 +534,10 @@ function sendToTracker(channel, payload) {
 function updateSettings(patch) {
   Object.assign(cfg, patch);
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => config.save(cfg), 400);
+  saveTimer = setTimeout(() => {
+    // Never overwrite legacy bytes during migration or read-only recovery.
+    if (progressRuntime?.service.snapshot().sync.phase === 'local') config.save(cfg);
+  }, 400);
   sendToOverlay('settings', publicSettings());
   updateTrayMenu();
 }
@@ -412,6 +550,8 @@ function localizedStatus() {
 
 function setTrackerStatus(status) {
   const changed = status.phase !== state.tracker.phase;
+  // Gemerkte Portal-Quelle ungültig → beim nächsten Versuch neu fragen
+  if (status.phase === 'capture-error') portalSource = null;
   state.tracker = status;
   const localized = localizedStatus();
   if (changed) log(`tracker-status: ${status.phase} – ${localized.message}`);
@@ -451,8 +591,7 @@ function togglePanel() {
 }
 
 function toggleFoundVisibility() {
-  updateSettings({ hideFound: !cfg.hideFound });
-  notify(tr(cfg.hideFound ? 'notice.foundHidden' : 'notice.foundShown'));
+  sendToOverlay('progress:toggle-hide-found');
 }
 
 function cycleOpacity() {
@@ -466,13 +605,14 @@ function cycleOpacity() {
 function setLanguage(code) {
   lang = I18n.resolve(code);
   updateSettings({ language: lang });
+  settingsOwner.sendLanguage(lang);
   sendToOverlay('tracker:status', localizedStatus());
-  sendProfiles();
   loadMarkerData(false);
   notify(tr('notice.languageChanged'));
 }
 
 function setDisplay(id) {
+  portalSource = null;
   updateSettings({ displayId: id });
   placeOverlay();
   sendToTracker('tracker:settings', trackerSettings());
@@ -539,8 +679,9 @@ function launchGenshinBorderless() {
 
 function reloadSettings() {
   const previousLang = lang;
-  cfg = config.load();
+  cfg = config.load({ preserveMalformed: true });
   lang = resolveLanguage();
+  settingsOwner.sendLanguage(lang);
   sendToOverlay('settings', publicSettings());
   sendToTracker('tracker:settings', trackerSettings());
   registerHotkeys();
@@ -557,147 +698,6 @@ function reloadSettings() {
   notify(tr('notice.settingsReloaded'));
 }
 
-// ---------- Profile ----------
-
-const PROFILE_WIDTH = 420;
-
-function backupDir() {
-  return path.join(app.getPath('userData'), 'backups');
-}
-
-function profileName(id) {
-  const profile = profiles.get(id);
-  return (profile && profile.name) || tr('profile.default', { n: id });
-}
-
-// Fundliste des aktiven Profils; kaputte Datei → neueste Sicherung, mit Hinweis
-function openFound() {
-  found = new FoundStore(profiles.foundFile(profiles.active), {
-    backupDir: backupDir(),
-    onError: (err) => {
-      log(`found: Speichern fehlgeschlagen – ${err.message}`);
-      notify(tr('notice.foundSaveFailed'));
-    },
-  });
-  const { recovered } = found;
-  if (recovered) {
-    log(`found: Profil ${profiles.active} kaputt – ${recovered.stamp ? `Sicherung ${recovered.stamp} geladen` : 'keine Sicherung'}`);
-    const date = recovered.stamp
-      && backup.parseStamp(recovered.stamp).toLocaleString(I18n.locale(lang), { dateStyle: 'short', timeStyle: 'short' });
-    notify(recovered.stamp ? tr('notice.foundRecovered', { date }) : tr('notice.foundLost'));
-  }
-  sendToOverlay('found:all', found.list());
-}
-
-// profiles.json nicht speicherbar: im Speicher geht es weiter, Hinweis reicht
-function editProfiles(change) {
-  try {
-    return change();
-  } catch (err) {
-    log(`profile: Speichern fehlgeschlagen – ${err.message}`);
-    notify(tr('notice.profileSaveFailed'));
-    return null;
-  }
-}
-
-// Tray, Panel und Abfrage auf den neuen Stand
-function profilesChanged() {
-  sendToOverlay('settings', publicSettings());
-  updateTrayMenu();
-  sendProfiles();
-}
-
-function switchProfile(id) {
-  if (id === profiles.active || !profiles.has(id)) return;
-  found.flush();
-  editProfiles(() => profiles.setActive(id));
-  openFound();
-  log(`profile: ${id} aktiv`);
-  profilesChanged();
-  notify(tr('notice.profile', { name: profileName(id) }));
-}
-
-function removeProfile(id) {
-  const wasActive = id === profiles.active;
-  if (wasActive) found.flush();
-  const removed = editProfiles(() => profiles.remove(id, backupDir()));
-  if (removed) {
-    log(`profile: ${id} gelöscht`);
-    if (wasActive) openFound();
-  }
-  profilesChanged();
-}
-
-function openBackups() {
-  fs.mkdirSync(backupDir(), { recursive: true });
-  shell.openPath(backupDir());
-}
-
-function profileState() {
-  return {
-    language: lang,
-    active: profiles.active,
-    ask: cfg.askProfile !== false,
-    list: profiles.list.map((p) => ({
-      id: p.id,
-      name: profileName(p.id),
-      count: p.id === profiles.active ? found.ids.size : (backup.readIds(profiles.foundFile(p.id)) || []).length,
-    })),
-  };
-}
-
-function sendProfiles() {
-  if (alive(profileWin)) profileWin.webContents.send('profiles:changed', profileState());
-}
-
-// Abfrage beim Start, aus Tray und Panel: Profil wählen, umbenennen, hinzufügen, löschen
-function showProfiles() {
-  if (alive(profileWin)) {
-    profileWin.show();
-    profileWin.focus();
-    return;
-  }
-  profileWin = new BrowserWindow({
-    width: PROFILE_WIDTH,
-    height: 320,
-    useContentSize: true,
-    show: false,
-    frame: false,
-    resizable: false,
-    minimizable: false,
-    maximizable: false,
-    fullscreenable: false,
-    alwaysOnTop: true,
-    backgroundColor: '#2a303f',
-    title: 'Genshin Map Overlay',
-    icon: ICON_PATH,
-    webPreferences: {
-      preload: path.join(__dirname, 'profiles', 'preload.js'),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      spellcheck: false,
-    },
-  });
-  profileWin.setAlwaysOnTop(true, 'screen-saver');
-  if (IS_MAC) profileWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  profileWin.loadFile(path.join(__dirname, 'profiles', 'index.html'));
-  profileWin.on('closed', () => {
-    profileWin = null;
-  });
-}
-
-// Höhe misst die Seite selbst; erst danach zeigen, sonst springt das Fenster
-function fitProfiles(height) {
-  const area = targetDisplay().workArea;
-  profileWin.setContentSize(PROFILE_WIDTH, Math.round(Math.min(area.height - 40, Math.max(160, height))));
-  if (profileWin.isVisible()) return;
-  const [width, outer] = profileWin.getSize();
-  profileWin.setPosition(Math.round(area.x + (area.width - width) / 2), Math.round(area.y + (area.height - outer) / 2));
-  profileWin.show();
-  profileWin.focus();
-}
-
 // ---------- Hotkeys ----------
 
 const HOTKEY_ACTIONS = {
@@ -711,10 +711,8 @@ const HOTKEY_ACTIONS = {
 // Marker in der Nähe (Minimap) als gefunden markieren
 function markNearby() {
   const id = state.nearby;
-  if (id === null || found.ids.has(id)) return;
-  found.toggle(id);
-  sendToOverlay('found:changed', { id, found: true });
-  sendToOverlay('nearby:done', id);
+  if (id === null) return;
+  sendToOverlay('nearby:mark', id);
 }
 
 // Nähe-Taste nur, solange das Overlay einen Marker anbietet: sonst bleibt sie für Spiel und andere Programme frei
@@ -778,11 +776,42 @@ function registerHotkeys() {
 // ---------- Tray ----------
 
 function createTray() {
-  tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: 16, height: 16, quality: 'best' }));
+  // Linux-Leisten skalieren selbst, größer bleibt dort scharf
+  const size = IS_LINUX ? 32 : 16;
+  tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: size, height: size, quality: 'best' }));
   tray.setToolTip('Genshin Map Overlay');
-  // macOS öffnet beim Klick das Menü, dort nicht zusätzlich umschalten
+  // macOS und Linux öffnen beim Klick meist das Menü, dort nicht zusätzlich umschalten
   if (IS_WIN) tray.on('click', () => setActive(!cfg.active));
   updateTrayMenu();
+}
+
+// Linux: Electron kann keinen Autostart → XDG-Autostart-Datei
+function autostartFile() {
+  return path.join(app.getPath('appData'), 'autostart', 'genshin-map-overlay.desktop');
+}
+
+function isAutostart() {
+  return IS_LINUX ? fs.existsSync(autostartFile()) : app.getLoginItemSettings().openAtLogin;
+}
+
+function setAutostart(on) {
+  if (!IS_LINUX) {
+    app.setLoginItemSettings({ openAtLogin: on });
+    return;
+  }
+  try {
+    if (!on) {
+      fs.rmSync(autostartFile(), { force: true });
+      return;
+    }
+    // AppImage: die Datei selbst, nicht der Mount-Ordner. Exec-Regeln: " ` $ \ maskieren, % verdoppeln
+    const exe = (process.env.APPIMAGE || process.execPath).replace(/["`$\\]/g, '\\$&').replace(/%/g, '%%');
+    const entry = ['[Desktop Entry]', 'Type=Application', 'Name=Genshin Map Overlay', `Exec="${exe}"`, 'Terminal=false', 'X-GNOME-Autostart-enabled=true', ''];
+    fs.mkdirSync(path.dirname(autostartFile()), { recursive: true });
+    fs.writeFileSync(autostartFile(), entry.join('\n'), 'utf8');
+  } catch (err) {
+    log(`autostart: ${err.message}`);
+  }
 }
 
 // Taste rechtsbündig anzeigen; registriert wird sie woanders (globalShortcut/Helfer)
@@ -802,21 +831,8 @@ function updateTrayMenu() {
     { type: 'separator', visible: IS_WIN },
     { label: tr('tray.active'), type: 'checkbox', checked: cfg.active, click: (item) => setActive(item.checked), ...hotkeyLabel('toggleOverlay') },
     { label: tr('tray.panel'), click: togglePanel, ...hotkeyLabel('togglePanel') },
+    { label: tr('tray.profiles'), click: openProfileSettings },
     { label: tr('tray.minimap'), type: 'checkbox', checked: cfg.minimap !== false, click: (item) => setMinimap(item.checked) },
-    {
-      // & ist im Menü sonst ein Tastenkürzel
-      label: tr('tray.profile', { name: profileName(profiles.active).replace(/&/g, '&&') }),
-      submenu: [
-        ...profiles.list.map((p) => ({
-          label: profileName(p.id).replace(/&/g, '&&'),
-          type: 'radio',
-          checked: p.id === profiles.active,
-          click: () => switchProfile(p.id),
-        })),
-        { type: 'separator' },
-        { label: tr('tray.manageProfiles'), click: showProfiles },
-      ],
-    },
     {
       label: tr('tray.helperStart'),
       visible: IS_WIN && !state.helperConnected && !state.isAdmin && cfg.hotkeysEnabled,
@@ -828,12 +844,12 @@ function updateTrayMenu() {
     { type: 'separator' },
     {
       // Nur installiert, sonst startet Windows die nackte electron.exe
-      label: tr('tray.autostart'),
+      label: tr(IS_LINUX ? 'tray.autostartLogin' : 'tray.autostart'),
       type: 'checkbox',
       visible: app.isPackaged,
-      checked: app.isPackaged && app.getLoginItemSettings().openAtLogin,
+      checked: app.isPackaged && isAutostart(),
       click: (item) => {
-        app.setLoginItemSettings({ openAtLogin: item.checked });
+        setAutostart(item.checked);
         log(`autostart: ${item.checked}`);
         updateTrayMenu();
       },
@@ -877,8 +893,13 @@ function updateTrayMenu() {
           },
         },
         { type: 'separator' },
-        { label: tr('tray.openSettings'), click: () => shell.openPath(config.filePath()) },
-        { label: tr('tray.openBackups'), click: openBackups },
+        {
+          label: tr('profile.ask'),
+          type: 'checkbox',
+          checked: cfg.askProfile,
+          click: item => updateSettings({ askProfile: item.checked }),
+        },
+        { label: tr('tray.openSettings'), click: () => shell.openPath(config.ensureFile()) },
         { label: tr('tray.reloadSettings'), click: reloadSettings },
       ],
     },
@@ -947,8 +968,6 @@ ipcMain.on('overlay:keyboard', (event, wanted) => {
 ipcMain.on('overlay:settings', (event, patch) => {
   if (!fromOverlay(event) || !patch || typeof patch !== 'object') return;
   const allowed = {};
-  if (Array.isArray(patch.enabledTypes)) allowed.enabledTypes = patch.enabledTypes.filter((t) => /^o\d+$/.test(t));
-  if (typeof patch.hideFound === 'boolean') allowed.hideFound = patch.hideFound;
   if (typeof patch.showInCaptures === 'boolean') {
     allowed.showInCaptures = patch.showInCaptures;
     overlayWin.setContentProtection(!patch.showInCaptures);
@@ -957,16 +976,6 @@ ipcMain.on('overlay:settings', (event, patch) => {
   if (Number.isFinite(patch.markerSize)) allowed.markerSize = Math.min(48, Math.max(14, patch.markerSize));
   updateSettings(allowed);
   if (typeof patch.minimap === 'boolean') setMinimap(patch.minimap);
-});
-
-ipcMain.on('overlay:found-toggle', (event, id) => {
-  if (!fromOverlay(event)) return;
-  const isFound = found.toggle(id);
-  sendToOverlay('found:changed', { id: Number(id), found: isFound });
-});
-
-ipcMain.on('overlay:profiles', (event) => {
-  if (fromOverlay(event)) showProfiles();
 });
 
 ipcMain.on('overlay:refresh-data', (event) => {
@@ -1103,51 +1112,4 @@ ipcMain.on('overlay:nearby', (event, id) => {
 // Spielfigur auf der Minimap (Kartenpixel) oder null
 ipcMain.on('tracker:minimap', (event, pos) => {
   if (fromTracker(event)) sendToOverlay('minimap', pos);
-});
-
-// Profil-Abfrage
-function fromProfiles(event) {
-  return alive(profileWin) && event.sender === profileWin.webContents;
-}
-
-ipcMain.handle('profiles:state', (event) => (fromProfiles(event) ? profileState() : null));
-
-ipcMain.handle('profiles:add', (event) => {
-  if (!fromProfiles(event)) return null;
-  const id = editProfiles(() => profiles.add(''));
-  profilesChanged();
-  return { id, state: profileState() };
-});
-
-// Standardname („Profil 2“) nicht festschreiben, sonst bleibt er beim Sprachwechsel deutsch
-ipcMain.handle('profiles:rename', (event, id, name) => {
-  if (!fromProfiles(event) || typeof name !== 'string') return null;
-  const key = String(id);
-  editProfiles(() => profiles.rename(key, name.trim() === tr('profile.default', { n: key }) ? '' : name));
-  profilesChanged();
-  return profileState();
-});
-
-ipcMain.handle('profiles:remove', (event, id) => {
-  if (!fromProfiles(event)) return null;
-  removeProfile(String(id));
-  return profileState();
-});
-
-ipcMain.on('profiles:choose', (event, id) => {
-  if (!fromProfiles(event)) return;
-  switchProfile(String(id));
-  profileWin.close();
-});
-
-ipcMain.on('profiles:ask', (event, on) => {
-  if (fromProfiles(event) && typeof on === 'boolean') updateSettings({ askProfile: on });
-});
-
-ipcMain.on('profiles:close', (event) => {
-  if (fromProfiles(event)) profileWin.close();
-});
-
-ipcMain.on('profiles:height', (event, height) => {
-  if (fromProfiles(event) && Number.isFinite(height)) fitProfiles(height);
 });

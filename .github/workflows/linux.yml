@@ -1,0 +1,94 @@
+name: Linux build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach the packages to (leave empty to build only)
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'assets/**'
+      - 'docs/map-transfers.md'
+      - 'tools/check-transfer-package.js'
+      - 'tools/smoke-linux.sh'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/linux.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      # Keep Electron's and electron-builder's caches in a known location.
+      XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Cache Electron downloads and packaging tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.XDG_CACHE_HOME }}/electron
+            ${{ env.XDG_CACHE_HOME }}/electron-builder
+          key: electron-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - run: npm ci --no-fund
+
+      - name: Build AppImage and Debian package
+        run: npm run dist:linux
+
+      - name: Verify packaged transfer files
+        run: |
+          check_dir=$(mktemp -d)
+          trap 'rm -rf -- "$check_dir"' EXIT
+          node node_modules/@electron/asar/bin/asar.js extract dist/linux-unpacked/resources/app.asar "$check_dir"
+          npm run check:transfer-package -- "$check_dir"
+
+      - name: Launch Linux packages under Xvfb
+        run: |
+          if ! command -v xvfb-run > /dev/null || ! command -v xauth > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb xauth
+          fi
+          xvfb-run -a -s '-screen 0 1920x1080x24' bash tools/smoke-linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
+          path: dist
+
+      - name: Attach packages to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: gh release upload --clobber -- "$RELEASE_TAG" dist/*.AppImage dist/*.deb
