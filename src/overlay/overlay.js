@@ -30,6 +30,36 @@ let nearbyDoneUntil = 0;
 let visibility = 0;
 let hover = -1;
 let drawnCount = 0;
+let mapMarkers = 0;
+let mapIcons = 0;
+let minimapMarkers = 0;
+let lastMinimapState = '';
+let lastDrawAt = null;
+let lastViewAt = null;
+let lastMapState = '';
+let lastMapLog = -Infinity;
+
+setInterval(() => {
+  const minimapState = target || settings.minimap === false ? '' :
+    !minimap ? 'untracked' : minimapMarkers ? 'markers' : 'empty';
+  if (minimapState !== lastMinimapState) {
+    lastMinimapState = minimapState;
+    if (minimapState) api.mapDiagnostics({ kind: 'minimap', state: minimapState, markers: minimapMarkers, enabled: enabled.size });
+  }
+  const state = target ? (!data ? 'no-data' : !mapMarkers ? 'empty' : mapIcons ? 'markers' : 'fallback-only') : '';
+  const now = performance.now();
+  if (state === lastMapState && (!state || now - lastMapLog < 30000)) return;
+  lastMapState = state;
+  lastMapLog = now;
+  api.mapDiagnostics({
+    state: state || 'unlocked',
+    markers: mapMarkers,
+    icons: mapIcons,
+    enabled: enabled.size,
+    drawAgeMs: lastDrawAt === null ? null : Math.round(now - lastDrawAt),
+    viewAgeMs: lastViewAt === null ? null : Math.round(now - lastViewAt),
+  });
+}, 1000);
 const drawnIndex = new Int32Array(MAX_DRAWN);
 const drawnX = new Float32Array(MAX_DRAWN);
 const drawnY = new Float32Array(MAX_DRAWN);
@@ -246,6 +276,10 @@ function draw() {
   const H = innerHeight;
   ctx.clearRect(0, 0, W, H);
   drawnCount = 0;
+  mapMarkers = 0;
+  mapIcons = 0;
+  minimapMarkers = 0;
+  lastDrawAt = performance.now();
   if (!data || !view || visibility <= 0) {
     if (data && minimap && settings.minimap !== false && visibility <= 0) drawMinimap();
     else if (nearby >= 0) setNearby(-1);
@@ -286,6 +320,7 @@ function draw() {
       if (icon) {
         // ganze Pixel: kein Flimmern der Kanten bei Bruchteil-Bewegungen
         ctx.drawImage(icon, Math.round(x - half), Math.round(y - size), Math.round(size), Math.round(size));
+        mapIcons++;
       } else {
         ctx.fillStyle = '#d3bc8e';
         ctx.beginPath();
@@ -294,6 +329,7 @@ function draw() {
       }
       if (isFound) drawCheck(x + half * 0.5, cy - half * 0.5, Math.max(6 * u, size * 0.28));
 
+      mapMarkers++;
       drawnIndex[drawnCount] = i;
       drawnX[drawnCount] = x;
       drawnY[drawnCount] = cy;
@@ -360,6 +396,7 @@ function drawMinimap() {
       const x = cx + dx * s;
       const y = cy + dy * s;
       const d = Math.hypot(dx, dy);
+      if (d * s <= r + half) minimapMarkers++;
       if (!isFound && d <= near && (closest < 0 || d < closestD)) {
         closest = i;
         closestD = d;
@@ -1205,6 +1242,7 @@ api.on('tracker:status', (next) => {
 });
 
 api.on('view', (next) => {
+  lastViewAt = performance.now();
   const wasLocked = !!target;
   if (next.locked) {
     const now = performance.now();
